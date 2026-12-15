@@ -3,7 +3,7 @@
 # that can be found in the LICENSE file.
 """Centralized package to import the required components of the ANTA framework."""
 
-from anta._runner import AntaRunFilters, AntaRunner
+from anta._runner import AntaRunContext, AntaRunFilters, AntaRunner
 from anta.catalog import AntaCatalog, AntaTestDefinition
 from anta.device import AsyncEOSDevice
 from anta.inventory import AntaInventory
@@ -16,6 +16,7 @@ from anta.result_manager.models import TestResult
 __all__ = [
     "AntaCatalog",
     "AntaInventory",
+    "AntaRunContext",
     "AntaRunFilters",
     "AntaRunner",
     "AntaTest",

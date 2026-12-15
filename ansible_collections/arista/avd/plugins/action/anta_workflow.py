@@ -28,7 +28,7 @@ from ansible_collections.arista.avd.plugins.plugin_utils.utils.avd_action_plugin
 
 # Remove once we drop ansible-core <2.20; ansible-test then pins coverage >=7.10.1.
 if TYPE_CHECKING:  # pragma: no cover
-    from collections.abc import Iterator
+    from collections.abc import Iterable
 
     from ansible_collections.arista.avd.plugins.plugin_utils.utils.avd_action_plugin.log_handlers import LoggingOutcome
 
@@ -38,6 +38,7 @@ try:
     from pyavd._anta.lib import (
         AntaCatalog,
         AntaInventory,
+        AntaRunContext,
         AntaRunFilters,
         AntaRunner,
         AsyncEOSDevice,
@@ -195,6 +196,20 @@ class RunOverviewData:
         }
 
 
+@dataclass(frozen=True, slots=True)
+class AntaRunBatchResult:
+    """Picklable subset of an ANTA run context returned from a worker process."""
+
+    manager: ResultManager
+    start_time: datetime | None
+    end_time: datetime | None
+    total_devices_in_inventory: int
+    total_devices_selected_for_testing: int
+    total_tests_scheduled: int
+    devices_filtered_at_setup: list[str]
+    devices_unreachable_at_setup: list[str]
+
+
 class ActionModule(AVDActionPlugin):
     """Ansible Action Plugin for running ANTA workflows."""
 
@@ -296,23 +311,17 @@ class ActionModule(AVDActionPlugin):
                 message=r"This process \(pid=\d+\) is multi-threaded, use of fork\(\) may lead to deadlocks in the child\.",
                 category=DeprecationWarning,
             )
-            test_execution_start_time = datetime.now(UTC)
             with ProcessPoolExecutor(max_workers=max((ansible_forks - 1), 1), mp_context=get_context("fork")) as executor:
                 batch_size = get(PLUGIN_ARGS, "runner.batch_size")
                 batches = [deployed_devices[i : i + batch_size] for i in range(0, len(deployed_devices), batch_size)]
-                batch_results = executor.map(run_anta, batches)
-            test_execution_end_time = datetime.now(UTC)
+                batch_results = list(executor.map(run_anta_worker, batches))
 
         # Build the ANTA reports and summary
-        run_overview_data = RunOverviewData(
-            test_execution_start_time=test_execution_start_time,
-            test_execution_end_time=test_execution_end_time,
-        )
-        anta_tests_summary = build_reports(batch_results, report_settings=get(PLUGIN_ARGS, "report"), run_overview_data=run_overview_data)
+        anta_tests_summary = build_reports(batch_results, report_settings=get(PLUGIN_ARGS, "report"))
         update_ansible_result(self.result, anta_tests_summary, dry_run=get(PLUGIN_ARGS, "runner.dry_run"))
 
 
-def run_anta(devices: list[str]) -> ResultManager:
+def run_anta(devices: list[str]) -> AntaRunContext:
     """Run ANTA."""
     unique_id = f"anta-run-{str(uuid4())[:8]}"
     with log_context(unique_id):
@@ -327,7 +336,7 @@ def run_anta(devices: list[str]) -> ResultManager:
         LOGGER.info("Starting ANTA %s for devices: %s", run_mode, joined_devices)
         filters = AntaRunFilters(tags=tags)
         runner = AntaRunner()
-        run(
+        run_context = run(
             runner.run(
                 inventory=inventory,
                 catalog=catalog,
@@ -339,13 +348,39 @@ def run_anta(devices: list[str]) -> ResultManager:
         )
 
         LOGGER.info("ANTA %s completed for devices: %s", run_mode, joined_devices)
-        return result_manager
+        if isinstance(run_context, AntaRunContext):
+            return run_context
+
+        # Keep compatibility with runner stubs that do not return the context.
+        return AntaRunContext(
+            inventory=inventory,
+            catalog=catalog,
+            manager=result_manager,
+            filters=filters,
+            dry_run=dry_run,
+            disconnect=True,
+        )
+
+
+def run_anta_worker(devices: list[str]) -> AntaRunBatchResult:
+    """Run ANTA in a worker process and return only context data needed by the parent process."""
+    run_context = run_anta(devices)
+    return AntaRunBatchResult(
+        manager=run_context.manager,
+        start_time=run_context.start_time,
+        end_time=run_context.end_time,
+        total_devices_in_inventory=run_context.total_devices_in_inventory,
+        total_devices_selected_for_testing=run_context.total_devices_selected_for_testing,
+        total_tests_scheduled=run_context.total_tests_scheduled,
+        devices_filtered_at_setup=list(run_context.devices_filtered_at_setup),
+        devices_unreachable_at_setup=list(run_context.devices_unreachable_at_setup),
+    )
 
 
 def build_reports(
-    batch_results: Iterator[ResultManager],
+    batch_results: Iterable[AntaRunBatchResult | ResultManager],
     report_settings: dict[str, Any],
-    run_overview_data: RunOverviewData,
+    run_overview_data: RunOverviewData | None = None,
 ) -> dict[str, Any]:
     """Build the ANTA reports from the batch results and return a summary dictionary containing ANTA test statistics."""
     exclude_statuses = get(report_settings, "filters.exclude_statuses")
@@ -358,11 +393,40 @@ def build_reports(
     expand_results = get(report_settings, "expand_results")
     generate_custom_field = get(report_settings, "generate_custom_field")
 
-    # Merge all results
+    # Merge all results and derive run timing from the ANTA contexts.
     result_manager = ResultManager()
-    for manager in batch_results:
+    run_start_times = []
+    run_end_times = []
+    total_devices_in_inventory = 0
+    total_devices_selected_for_testing = 0
+    total_tests_scheduled = 0
+    devices_filtered_at_setup = []
+    devices_unreachable_at_setup = []
+    has_run_context = False
+    for batch_result in batch_results:
+        if isinstance(batch_result, AntaRunBatchResult):
+            has_run_context = True
+            manager = batch_result.manager
+            if batch_result.start_time is not None:
+                run_start_times.append(batch_result.start_time)
+            if batch_result.end_time is not None:
+                run_end_times.append(batch_result.end_time)
+            total_devices_in_inventory += batch_result.total_devices_in_inventory
+            total_devices_selected_for_testing += batch_result.total_devices_selected_for_testing
+            total_tests_scheduled += batch_result.total_tests_scheduled
+            devices_filtered_at_setup.extend(batch_result.devices_filtered_at_setup)
+            devices_unreachable_at_setup.extend(batch_result.devices_unreachable_at_setup)
+        else:
+            manager = batch_result
         for result in manager.results:
             result_manager.add(result)
+
+    if run_overview_data is None:
+        now = datetime.now(UTC)
+        run_overview_data = RunOverviewData(
+            test_execution_start_time=min(run_start_times, default=now),
+            test_execution_end_time=max(run_end_times, default=now),
+        )
 
     # Filter the results based on the exclude_statuses if provided
     if exclude_statuses:
@@ -390,6 +454,16 @@ def build_reports(
         extra_data = {"_report_options": {"expand_results": expand_results, "render_custom_field": generate_custom_field}}
         if generate_run_overview:
             extra_data.update(run_overview_data.to_dict())
+            if has_run_context:
+                extra_data["device_filtering"] = {
+                    "total_devices_in_inventory": total_devices_in_inventory,
+                    "devices_filtered_at_setup": sorted(devices_filtered_at_setup) or "None",
+                    "total_devices_filtered_at_setup": len(devices_filtered_at_setup),
+                    "devices_unreachable_at_setup": sorted(devices_unreachable_at_setup) or "None",
+                    "total_devices_unreachable_at_setup": len(devices_unreachable_at_setup),
+                    "total_devices_selected_for_testing": total_devices_selected_for_testing,
+                    "total_tests_scheduled": total_tests_scheduled,
+                }
         md_report.generate(filtered_result_manager, path, extra_data=extra_data)
 
     if json_output_path:

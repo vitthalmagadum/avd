@@ -111,8 +111,8 @@ options:
     suboptions:
       generate_run_overview:
         description: |-
-          If `true`, generate the Markdown report Run Overview section with test execution start time, end time, and total duration.
-          Additional run metrics may be added to this section in future releases.
+          If `true`, generate the Markdown report Run Overview section with test execution start time, end time, total duration,
+          and device filtering details: total and selected device counts, plus the names and counts of filtered and unreachable devices.
           Keep disabled when deterministic report content is required across repeated runs.
         type: bool
         default: false

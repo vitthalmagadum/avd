@@ -298,7 +298,7 @@ def test_run_anta_passes_arguments_to_runner(
         disconnect=True,
     )
     run_async.assert_called_once_with(runner_result)
-    assert result is result_manager
+    assert result.manager is result_manager
 
 
 def test_run_anta_filters_inventory_by_tags_with_anta_runner(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -454,13 +454,23 @@ def test_build_reports_adds_markdown_run_overview_when_enabled() -> None:
             "status_priority": ["error", "failure", "skipped", "success", "unset"],
         },
     }
+    batch_result = anta_module.AntaRunBatchResult(
+        manager=mock_result_manager,
+        start_time=test_execution_start_time,
+        end_time=test_execution_end_time,
+        total_devices_in_inventory=3,
+        total_devices_selected_for_testing=1,
+        total_tests_scheduled=4,
+        devices_filtered_at_setup=["spine1"],
+        devices_unreachable_at_setup=["leaf2"],
+    )
     with (
         patch(f"{MODULE_PATH}.ResultManager", return_value=mock_result_manager),
         patch(f"{MODULE_PATH}.sort_result_manager"),
         patch(f"{MODULE_PATH}.MDReportGenerator") as mock_md_report,
     ):
         build_reports(
-            iter([]),
+            iter([batch_result]),
             report_settings,
             run_overview_data=anta_module.RunOverviewData(
                 test_execution_start_time=test_execution_start_time,
@@ -472,6 +482,15 @@ def test_build_reports_adds_markdown_run_overview_when_enabled() -> None:
     assert md_extra_data["test_execution_start_time"] == test_execution_start_time
     assert md_extra_data["test_execution_end_time"] == test_execution_end_time
     assert md_extra_data["total_duration"] == test_execution_end_time - test_execution_start_time
+    assert md_extra_data["device_filtering"] == {
+        "total_devices_in_inventory": 3,
+        "devices_filtered_at_setup": ["spine1"],
+        "total_devices_filtered_at_setup": 1,
+        "devices_unreachable_at_setup": ["leaf2"],
+        "total_devices_unreachable_at_setup": 1,
+        "total_devices_selected_for_testing": 1,
+        "total_tests_scheduled": 4,
+    }
 
 
 def test_action_module_run_raises_when_pyavd_missing(action_module: Callable[..., ActionModule]) -> None:
